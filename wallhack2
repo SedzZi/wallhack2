@@ -1,0 +1,585 @@
+-- Polaris Alpha LOS Highlighter v5
+-- LocalScript (StarterPlayerScripts)
+
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService     = game:GetService("TweenService")
+local Workspace        = game:GetService("Workspace")
+
+local me = Players.LocalPlayer
+
+-- =============== CONFIG ===============
+local Config = {
+	Enabled             = false,           -- Wallhack başlangıçta kapalı
+	TickInterval        = 0.05,
+	MaxDistance         = 230,
+	FovDotMin           = 0.04,
+	RescanProbability   = 0.15,
+	IncludeAccessories  = true,
+	OnlyEnemies         = false,
+	UseCheapFullRed     = true,
+	DepthAlwaysOnTop    = true,
+
+	FillTransparency    = 0.18,
+	-- Outline tamamen kapalı:
+	OutlineTransparency = 1,
+	OutlineColor        = Color3.fromRGB(0, 0, 0),
+
+	ColorVisible        = Color3.fromRGB(255, 240, 160), -- Görünen (sarı)
+	ColorHidden         = Color3.fromRGB(255, 90, 90),   -- Görünmeyen (kırmızı)
+
+	MenuKey             = Enum.KeyCode.U,  -- Menü aç/kapa
+}
+
+-- =============== STATE ===============
+local perTarget = {} -- [Player] = {char, parts, idx, hl = {[BasePart] = Highlight}}
+local accum = 0
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local GuiRefs = {
+	ScreenGui = nil,
+	SystemToggleRefresh = nil,
+	MenuVisible = true,
+}
+
+-- =============== HELPERS ===============
+local function isEnemy(p: Player): boolean
+	if not Config.OnlyEnemies then
+		return p ~= me
+	end
+	if p == me then
+		return false
+	end
+	if me.Team and p.Team and me.Team == p.Team then
+		return false
+	end
+	return true
+end
+
+local function shouldTrack(p: Player): boolean
+	return p ~= me and isEnemy(p)
+end
+
+local function isValidChar(char: Model?): boolean
+	if not char or not char.Parent then
+		return false
+	end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	return hum and hum.Health > 0
+end
+
+local function collectParts(char: Model)
+	local list = {}
+	for _, d in ipairs(char:GetDescendants()) do
+		if d:IsA("BasePart") then
+			if not Config.IncludeAccessories then
+				-- Gerekirse Accessory/Tool filtrele
+				table.insert(list, d)
+			else
+				table.insert(list, d)
+			end
+		end
+	end
+	return list
+end
+
+local function applyHighlightVisual(hl: Highlight)
+	hl.FillTransparency = Config.FillTransparency
+	hl.OutlineTransparency = Config.OutlineTransparency
+	hl.OutlineColor = Config.OutlineColor
+	hl.DepthMode = Config.DepthAlwaysOnTop
+		and Enum.HighlightDepthMode.AlwaysOnTop
+		or Enum.HighlightDepthMode.Occluded
+end
+
+local function ensureHighlightEntry(targetData, part: BasePart)
+	if not part or not part.Parent then
+		return nil
+	end
+	local hl = targetData.hl[part]
+	if not hl or hl.Parent == nil then
+		hl = Instance.new("Highlight")
+		hl.Name = "LOS_PartHighlight"
+		hl.Adornee = part
+		hl.FillColor = Config.ColorHidden
+		applyHighlightVisual(hl)
+		hl.Parent = part
+		targetData.hl[part] = hl
+	else
+		applyHighlightVisual(hl)
+	end
+	return hl
+end
+
+local function removeHighlightEntry(targetData, part: BasePart)
+	local hl = targetData.hl[part]
+	if hl then
+		targetData.hl[part] = nil
+		if hl.Parent then
+			hl:Destroy()
+		end
+	end
+end
+
+local function cheapPass(char: Model): boolean
+	local cam = Workspace.CurrentCamera
+	if not cam then
+		return false
+	end
+	local hrp = char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
+	if not hrp then
+		return false
+	end
+
+	local origin = cam.CFrame.Position
+	local v = hrp.Position - origin
+	if v.Magnitude > Config.MaxDistance then
+		return false
+	end
+
+	local dir = v.Unit
+	if cam.CFrame.LookVector:Dot(dir) < Config.FovDotMin then
+		return false
+	end
+
+	local _, onScreen = cam:WorldToViewportPoint(hrp.Position)
+	return onScreen == true
+end
+
+local function isPartVisible(part: BasePart, targetChar: Model): boolean
+	local cam = Workspace.CurrentCamera
+	if not cam or not part or not part.Parent then
+		return false
+	end
+
+	local origin = cam.CFrame.Position
+	local dir = part.Position - origin
+	if dir.Magnitude < 0.1 then
+		return true
+	end
+
+	rayParams.FilterDescendantsInstances = { me.Character }
+
+	local hit = Workspace:Raycast(origin, dir, rayParams)
+	if not hit then
+		return true
+	end
+
+	return hit.Instance:IsDescendantOf(targetChar)
+end
+
+local function cleanupTarget(p: Player)
+	local t = perTarget[p]
+	if not t then
+		return
+	end
+	for _, hl in pairs(t.hl) do
+		if hl and hl.Parent then
+			hl:Destroy()
+		end
+	end
+	perTarget[p] = nil
+end
+
+local function initTarget(p: Player)
+	if not shouldTrack(p) then
+		return
+	end
+	local char = p.Character
+	if not isValidChar(char) then
+		return
+	end
+
+	cleanupTarget(p)
+
+	local parts = collectParts(char)
+	local data = {
+		char = char,
+		parts = parts,
+		idx = 1,
+		hl = {},
+	}
+	perTarget[p] = data
+
+	for _, part in ipairs(parts) do
+		ensureHighlightEntry(data, part)
+	end
+end
+
+local function onCharacterAdded(p: Player, char: Model)
+	if not shouldTrack(p) then
+		return
+	end
+	task.delay(0.25, function()
+		if p.Character == char then
+			initTarget(p)
+		end
+	end)
+end
+
+local function trackPlayer(p: Player)
+	if not shouldTrack(p) then
+		return
+	end
+	p.CharacterAdded:Connect(function(c) onCharacterAdded(p, c) end)
+	p.CharacterRemoving:Connect(function() cleanupTarget(p) end)
+	if p.Character then
+		initTarget(p)
+	end
+end
+
+for _, p in ipairs(Players:GetPlayers()) do
+	trackPlayer(p)
+end
+
+Players.PlayerAdded:Connect(trackPlayer)
+Players.PlayerRemoving:Connect(function(p) cleanupTarget(p) end)
+
+-- =============== ENABLE/DISABLE WALLHACK ===============
+local function applyEnabledState()
+	for _, t in pairs(perTarget) do
+		for _, hl in pairs(t.hl) do
+			if hl then
+				hl.Enabled = Config.Enabled
+			end
+		end
+	end
+	if GuiRefs.SystemToggleRefresh then
+		GuiRefs.SystemToggleRefresh()
+	end
+end
+
+local function setEnabled(v: boolean)
+	Config.Enabled = v
+	applyEnabledState()
+end
+
+-- =============== MAIN LOOP ===============
+RunService.Heartbeat:Connect(function(dt)
+	if not Config.Enabled then
+		return
+	end
+
+	accum += dt
+	if accum < Config.TickInterval then
+		return
+	end
+	accum = 0
+
+	local cam = Workspace.CurrentCamera
+	if not cam then
+		return
+	end
+
+	for p, t in pairs(perTarget) do
+		local char = t.char
+		if (not char) or (not char.Parent) or (not isValidChar(char)) or (not shouldTrack(p)) then
+			cleanupTarget(p)
+			continue
+		end
+
+		if math.random() < Config.RescanProbability then
+			local latest = collectParts(char)
+			local existing = {}
+			for _, part in ipairs(t.parts) do
+				if part and part.Parent then
+					existing[part] = true
+				end
+			end
+			for _, part in ipairs(latest) do
+				if part and part.Parent and not existing[part] then
+					table.insert(t.parts, part)
+					ensureHighlightEntry(t, part)
+				end
+			end
+			for part in pairs(t.hl) do
+				if not part.Parent then
+					removeHighlightEntry(t, part)
+				end
+			end
+		end
+
+		local parts = t.parts
+		local n = #parts
+		if n == 0 then
+			continue
+		end
+
+		local inCheap = cheapPass(char)
+		local perTick = math.min(22, n) -- sabit, menüden kaldırıldı
+
+		for _ = 1, perTick do
+			if t.idx > n then
+				t.idx = 1
+			end
+
+			local part = parts[t.idx]
+			t.idx += 1
+
+			if not part or not part.Parent then
+				if part then
+					removeHighlightEntry(t, part)
+				end
+			else
+				local hl = ensureHighlightEntry(t, part)
+				if hl then
+					applyHighlightVisual(hl)
+
+					if not inCheap then
+						if Config.UseCheapFullRed then
+                            -- ekran dışı / uzak ise kırmızı
+							hl.FillColor = Config.ColorHidden
+						end
+					else
+						local visible = isPartVisible(part, char)
+						hl.FillColor = visible and Config.ColorVisible or Config.ColorHidden
+					end
+				end
+			end
+		end
+	end
+end)
+
+-- =============== MENU (ORTA EKRAN) ===============
+local function createMenu()
+	local playerGui = me:WaitForChild("PlayerGui")
+
+	local screenGui = Instance.new("ScreenGui")
+	screenGui.Name = "LOS_Menu"
+	screenGui.ResetOnSpawn = false
+	screenGui.IgnoreGuiInset = true
+	screenGui.Enabled = true
+	screenGui.Parent = playerGui
+	GuiRefs.ScreenGui = screenGui
+
+	-- Sadece buton ve satırlar (arka plan panel yok)
+	-- Hepsini ortalamak için görünmez bir container
+	local container = Instance.new("Frame")
+	container.Name = "Container"
+	container.AnchorPoint = Vector2.new(0.5, 0.5)
+	container.Position = UDim2.new(0.5, 0, 0.5, 0)
+	container.Size = UDim2.new(0, 260, 0, 140)
+	container.BackgroundTransparency = 1
+	container.Parent = screenGui
+
+	local layout = Instance.new("UIListLayout")
+	layout.Padding = UDim.new(0, 6)
+	layout.FillDirection = Enum.FillDirection.Vertical
+	layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	layout.VerticalAlignment = Enum.VerticalAlignment.Center
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.Parent = container
+
+	local function addLabel(text: string, bold: boolean)
+		local lbl = Instance.new("TextLabel")
+		lbl.BackgroundTransparency = 1
+		lbl.TextXAlignment = Enum.TextXAlignment.Center
+		lbl.Font = bold and Enum.Font.GothamSemibold or Enum.Font.Gotham
+		lbl.Text = text
+		lbl.TextSize = bold and 18 or 14
+		lbl.TextColor3 = Color3.fromRGB(230, 235, 245)
+		lbl.Size = UDim2.new(1, 0, 0, bold and 22 or 18)
+		lbl.Parent = container
+		return lbl
+	end
+
+	local function addToggle(labelText: string, get, set)
+		local btn = Instance.new("TextButton")
+		btn.BackgroundColor3 = Color3.fromRGB(20, 28, 40)
+		btn.Size = UDim2.new(1, -20, 0, 26)
+		btn.Text = ""
+		btn.AutoButtonColor = false
+		btn.Parent = container
+
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, 8)
+		c.Parent = btn
+
+		local lbl = Instance.new("TextLabel")
+		lbl.BackgroundTransparency = 1
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Font = Enum.Font.Gotham
+		lbl.TextSize = 13
+		lbl.TextColor3 = Color3.fromRGB(220, 228, 240)
+		lbl.Text = labelText
+		lbl.Size = UDim2.new(1, -40, 1, 0)
+		lbl.Position = UDim2.new(0, 8, 0, 0)
+		lbl.Parent = btn
+
+		local dot = Instance.new("Frame")
+		dot.Size = UDim2.new(0, 18, 0, 18)
+		dot.Position = UDim2.new(1, -24, 0.5, -9)
+		dot.BackgroundColor3 = Color3.fromRGB(120, 40, 40)
+		dot.BorderSizePixel = 0
+		dot.Parent = btn
+
+		local dc = Instance.new("UICorner")
+		dc.CornerRadius = UDim.new(1, 0)
+		dc.Parent = dot
+
+		local function refresh()
+			local v = get()
+			local color = v and Color3.fromRGB(80, 200, 130) or Color3.fromRGB(120, 40, 40)
+			local txt = v and (labelText .. ": ON") or (labelText .. ": OFF")
+			lbl.Text = txt
+			TweenService:Create(dot, TweenInfo.new(0.1), {BackgroundColor3 = color}):Play()
+		end
+
+		btn.MouseButton1Click:Connect(function()
+			set(not get())
+			refresh()
+		end)
+
+		refresh()
+		return refresh
+	end
+
+	local function addColorRow(title: string, getColor, setColor)
+		local row = Instance.new("Frame")
+		row.BackgroundTransparency = 1
+		row.Size = UDim2.new(1, -20, 0, 22)
+		row.Parent = container
+
+		local rl = Instance.new("UIListLayout")
+		rl.FillDirection = Enum.FillDirection.Horizontal
+		rl.HorizontalAlignment = Enum.HorizontalAlignment.Left
+		rl.VerticalAlignment = Enum.VerticalAlignment.Center
+		rl.Padding = UDim.new(0, 4)
+		rl.Parent = row
+
+		local lbl = Instance.new("TextLabel")
+		lbl.BackgroundTransparency = 1
+		lbl.Font = Enum.Font.Gotham
+		lbl.TextSize = 12
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.TextColor3 = Color3.fromRGB(220, 228, 240)
+		lbl.Text = title
+		lbl.Size = UDim2.new(0.45, 0, 1, 0)
+		lbl.Parent = row
+
+		local function makeBox()
+			local box = Instance.new("TextBox")
+			box.BackgroundColor3 = Color3.fromRGB(16, 24, 35)
+			box.Size = UDim2.new(0, 40, 1, 0)
+			box.Font = Enum.Font.Gotham
+			box.TextSize = 11
+			box.TextColor3 = Color3.fromRGB(230, 235, 245)
+			box.ClearTextOnFocus = false
+
+			local c = Instance.new("UICorner")
+			c.CornerRadius = UDim.new(0, 4)
+			c.Parent = box
+
+			box.Parent = row
+			return box
+		end
+
+		local rBox = makeBox()
+		local gBox = makeBox()
+		local bBox = makeBox()
+
+		local function refreshFromConfig()
+			local col = getColor()
+			rBox.Text = tostring(math.floor(col.R * 255 + 0.5))
+			gBox.Text = tostring(math.floor(col.G * 255 + 0.5))
+			bBox.Text = tostring(math.floor(col.B * 255 + 0.5))
+		end
+
+		local function applyFromBoxes()
+			local r = tonumber(rBox.Text) or 0
+			local g = tonumber(gBox.Text) or 0
+			local b = tonumber(bBox.Text) or 0
+			r = math.clamp(r, 0, 255)
+			g = math.clamp(g, 0, 255)
+			b = math.clamp(b, 0, 255)
+			local col = Color3.fromRGB(r, g, b)
+			setColor(col)
+		end
+
+		local function hook(box)
+			box.FocusLost:Connect(function(enter)
+				if not enter then
+					return
+				end
+				applyFromBoxes()
+				refreshFromConfig()
+			end)
+		end
+
+		hook(rBox)
+		hook(gBox)
+		hook(bBox)
+
+		refreshFromConfig()
+	end
+
+	addLabel("LOS Highlighter", true)
+	addLabel("Menu Key : " .. Config.MenuKey.Name .. " (Toggle)", false)
+
+	-- Wallhack ana toggle (sadece buradan aç/kapa)
+	GuiRefs.SystemToggleRefresh = addToggle("System", function() return Config.Enabled end, function(v)
+		setEnabled(v)
+	end)
+
+	-- AlwaysOnTop
+	addToggle("AlwaysOnTop", function() return Config.DepthAlwaysOnTop end, function(v)
+		Config.DepthAlwaysOnTop = v
+		for _, t in pairs(perTarget) do
+			for _, hl in pairs(t.hl) do
+				if hl then
+					hl.DepthMode = v and Enum.HighlightDepthMode.AlwaysOnTop or Enum.HighlightDepthMode.Occluded
+				end
+			end
+		end
+	end)
+
+	-- Only Enemies
+	addToggle("Only Enemies", function() return Config.OnlyEnemies end, function(v)
+		Config.OnlyEnemies = v
+		for p in pairs(perTarget) do
+			cleanupTarget(p)
+		end
+		for _, p in ipairs(Players:GetPlayers()) do
+			trackPlayer(p)
+		end
+	end)
+
+	-- Renkler
+	addColorRow("Visible RGB", function() return Config.ColorVisible end, function(col)
+		Config.ColorVisible = col
+	end)
+
+	addColorRow("Hidden RGB", function() return Config.ColorHidden end, function(col)
+		Config.ColorHidden = col
+	end)
+end
+
+-- Menü aç/kapa (Sadece GUI, wallhack değil)
+local function toggleMenu()
+	if not GuiRefs.ScreenGui then
+		return
+	end
+	GuiRefs.MenuVisible = not GuiRefs.MenuVisible
+	GuiRefs.ScreenGui.Enabled = GuiRefs.MenuVisible
+end
+
+UserInputService.InputBegan:Connect(function(input, gp)
+	if gp then
+		return
+	end
+	if input.KeyCode == Config.MenuKey then
+		toggleMenu()
+	end
+end)
+
+task.spawn(function()
+	local pg = me:WaitForChild("PlayerGui", 10)
+	if not pg then
+		warn("[LOS] PlayerGui yok, menu olusmadi.")
+		return
+	end
+	createMenu()
+	applyEnabledState()
+end)
